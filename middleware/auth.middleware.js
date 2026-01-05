@@ -22,3 +22,13 @@ export const authMiddleware = (req, res, next) => {
       .json({ success: false, error: "Invalid or expired token" });
   }
 };
+
+export const teacherMiddleware = (req, res, next) => {
+  if (req.user && req.user.role === "teacher") {
+    next();
+  } else {
+    return res
+      .status(403)
+      .json({ success: false, error: "Forbidden: Access is denied" });
+  }
+};
