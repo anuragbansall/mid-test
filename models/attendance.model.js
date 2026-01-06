@@ -14,3 +14,5 @@ const attendanceSchema = new mongoose.Schema({
     enum: ["present", "absent"],
   },
 });
+
+export default mongoose.model("Attendance", attendanceSchema);

@@ -8,22 +8,18 @@ import {
 } from "./middleware/auth.middleware.js";
 import classRouter from "./routes/class.routes.js";
 import userModel from "./models/user.model.js";
+import { WebSocketServer } from "ws";
+import http from "http";
+import jwt from "jsonwebtoken";
+import classModel from "./models/class.model.js";
+import attendanceModel from "./models/attendance.model.js";
 
 dotenv.config();
 
 connectDb();
 
 const app = express();
-
-// const activeSession = {
-//   classId: "c101", // current active class
-//   startedAt: "2025-03-11T10:00:00.000Z", // ISO string
-//   attendance: {
-//     s100: "present",
-//     s101: "absent",
-//     // studentId: status
-//   },
-// };
+const server = http.createServer(app);
 
 const activeSession = {
   classId: null,
@@ -61,8 +57,210 @@ app.post("/attendance/start", authMiddleware, teacherMiddleware, (req, res) => {
     .json({ message: "Attendance session started", activeSession });
 });
 
+const wss = new WebSocketServer({ server });
+
+wss.on("connection", async (ws, req) => {
+  try {
+    const url = new URL(req.url, "http://localhost");
+    const token = url.searchParams.get("token");
+
+    if (!token) {
+      ws.close(1008, "Token missing");
+      return;
+    }
+
+    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+
+    ws.user = {
+      userId: decoded.userId,
+      role: decoded.role,
+    };
+
+    ws.on("message", async (data) => {
+      const message = JSON.parse(data.toString());
+
+      const user = ws.user;
+
+      switch (message.event) {
+        case "ATTENDANCE_MARKED":
+          if (!user.role || user.role !== "teacher") {
+            ws.close(1008, "Only teachers can mark attendance");
+            return;
+          }
+
+          if (!activeSession.classId) {
+            ws.send(
+              JSON.stringify({
+                event: "ERROR",
+                message: "No active attendance session",
+              })
+            );
+            return;
+          }
+
+          activeSession.attendance[message.data.studentId] =
+            message.data.status;
+
+          wss.clients.forEach((client) => {
+            if (client.readyState === client.OPEN) {
+              client.send(
+                JSON.stringify({
+                  event: "ATTENDANCE_UPDATED",
+                  data: {
+                    studentId: message.data.studentId,
+                    status: message.data.status,
+                    attendance: activeSession.attendance,
+                  },
+                })
+              );
+            }
+          });
+
+          console.log(activeSession);
+
+          break;
+
+        case "TODAY_SUMMARY":
+          if (!user.role || user.role !== "teacher") {
+            ws.close(1008, "Only teachers can mark attendance");
+            return;
+          }
+
+          if (!activeSession.classId) {
+            ws.send(
+              JSON.stringify({
+                event: "ERROR",
+                message: "No active attendance session",
+              })
+            );
+            return;
+          }
+
+          wss.clients.forEach((client) => {
+            if (client.readyState === client.OPEN) {
+              client.send(
+                JSON.stringify({
+                  event: "TODAY_SUMMARY",
+                  data: {
+                    present: Object.values(activeSession.attendance).filter(
+                      (status) => status === "present"
+                    ).length,
+                    absent: Object.values(activeSession.attendance).filter(
+                      (status) => status === "absent"
+                    ).length,
+                    total: Object.keys(activeSession.attendance).length,
+                  },
+                })
+              );
+            }
+          });
+
+          break;
+
+        case "MY_ATTENDANCE":
+          if (!user.role || user.role !== "student") {
+            ws.close(1008, "Only students can view their attendance");
+            return;
+          }
+
+          const isPresent = activeSession.attendance[user.userId] === "present";
+
+          console.log(user);
+
+          console.log(activeSession.attendance[user.userId]);
+
+          ws.send(
+            JSON.stringify({
+              event: "MY_ATTENDANCE",
+              data: {
+                status: isPresent ? "present" : "absent",
+              },
+            })
+          );
+
+          break;
+
+        case "DONE":
+          if (!user.role || user.role !== "teacher") {
+            ws.close(1008, "Only teachers can mark attendance");
+            return;
+          }
+
+          if (!activeSession.classId) {
+            ws.send(
+              JSON.stringify({
+                event: "ERROR",
+                message: "No active attendance session",
+              })
+            );
+            return;
+          }
+
+          const classDoc = await classModel
+            .findById(activeSession.classId)
+            .populate("studentIds");
+
+          const finalAttendance = {};
+
+          classDoc.studentIds.forEach((student) => {
+            finalAttendance[student._id] =
+              activeSession.attendance[student._id] || "absent";
+          });
+
+          await attendanceModel.deleteMany({ classId: activeSession.classId });
+
+          const attendanceDocs = Object.entries(finalAttendance).map(
+            ([studentId, status]) => ({
+              classId: activeSession.classId,
+              studentId,
+              status,
+            })
+          );
+
+          await attendanceModel.insertMany(attendanceDocs);
+
+          const values = Object.values(finalAttendance);
+          const summary = {
+            present: values.filter((v) => v === "present").length,
+            absent: values.filter((v) => v === "absent").length,
+            total: values.length,
+          };
+
+          activeSession.classId = null;
+          activeSession.startedAt = null;
+          activeSession.attendance = {};
+
+          wss.clients.forEach((client) => {
+            if (client.readyState === client.OPEN) {
+              client.send(
+                JSON.stringify({
+                  event: "DONE",
+                  data: {
+                    summary,
+                    attendance: finalAttendance,
+                  },
+                })
+              );
+            }
+          });
+
+          break;
+      }
+    });
+
+    ws.on("close", () => {
+      console.log("WebSocket client disconnected");
+    });
+
+    ws.on("error", console.error);
+  } catch (err) {
+    console.error("WebSocket connection error:", err);
+    ws.close(1008, "Authentication error");
+  }
+});
+
 const PORT = process.env.PORT || 3000;
 
-app.listen(PORT, () => {
+server.listen(PORT, () => {
   console.log(`Server is running on port ${PORT}`);
 });
